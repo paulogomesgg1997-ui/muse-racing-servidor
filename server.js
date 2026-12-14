@@ -9,8 +9,10 @@
  * Fluxo (protocolo do cliente Muse Racing 3.6):
  * 1. O jogo conecta em wss://SEU-SERVICO.onrender.com e envia "hello" + "ping".
  * 2. O jogo envia: { "type": "queue_join", "name": "Jota Games", "carIdx": 0,
- *    "carName": "...", "topKmh": 200, "maxPlayers": 8, "laps": 2 }
- * 3. O servidor responde "queue_update" e, com 2+ jogadores, "match_found"
+ *    "carName": "...", "topKmh": 200, "maxPlayers": 2, "laps": 2 }
+ *    (o servidor ignora maxPlayers do cliente: é sempre 1 contra 1)
+ * 3. O servidor responde "queue_update" (needed: 2) e, com exatamente
+ *    2 jogadores, "match_found"
  *    (roomId, youId, trackIdx 0-29, laps, startInMs, players[{id,name,carIdx}]).
  * 4. Durante a corrida, o jogo envia "state" {total, offset, speed, time, lap}
  *    e o servidor repassa como "player_state" {id, total, offset, speed}.
@@ -26,8 +28,10 @@ const { WebSocketServer, WebSocket } = require('ws');
 const PORT = Number(process.env.PORT) || 10000;
 const HOST = '0.0.0.0';
 
+// Corrida rápida é 1 contra 1: larga com 2 e nunca passa de 2 por sala.
+// Quem procurar depois fica na fila para a próxima dupla.
 const MIN_PLAYERS = 2;
-const MAX_PLAYERS = 8;
+const MAX_PLAYERS = 2;
 const COUNTDOWN_MS = 5000;
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const MAX_MESSAGES_PER_SECOND = 60;
@@ -84,7 +88,7 @@ function sendQueueStatus() {
   const message = {
     type: 'queue_update',
     count: queue.length,
-    needed: MAX_PLAYERS,
+    needed: MIN_PLAYERS,
     playersWaiting: queue.length,
     minPlayers: MIN_PLAYERS,
     maxPlayers: MAX_PLAYERS,
