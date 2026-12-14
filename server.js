@@ -6,12 +6,17 @@
  * Um único processo HTTP + WebSocket, pronto para o Render.
  * O Render informa a porta em process.env.PORT; localmente usa 10000.
  *
- * Fluxo:
- * 1. O jogo conecta em wss://SEU-SERVICO.onrender.com
- * 2. O jogo envia: { "type": "join", "name": "Jota Games", "carId": "uno" }
- * 3. O servidor junta de 2 a 6 jogadores e inicia uma contagem de 5 segundos.
- * 4. Durante a corrida, o jogo envia o estado do carro com "type": "state".
- * 5. Ao cruzar a linha de chegada, o jogo envia { "type": "finish", "timeMs": 123456 }.
+ * Fluxo (protocolo do cliente Muse Racing 3.6):
+ * 1. O jogo conecta em wss://SEU-SERVICO.onrender.com e envia "hello" + "ping".
+ * 2. O jogo envia: { "type": "queue_join", "name": "Jota Games", "carIdx": 0,
+ *    "carName": "...", "topKmh": 200, "maxPlayers": 8, "laps": 2 }
+ * 3. O servidor responde "queue_update" e, com 2+ jogadores, "match_found"
+ *    (roomId, youId, trackIdx 0-29, laps, startInMs, players[{id,name,carIdx}]).
+ * 4. Durante a corrida, o jogo envia "state" {total, offset, speed, time, lap}
+ *    e o servidor repassa como "player_state" {id, total, offset, speed}.
+ * 5. Ao terminar, o jogo envia { "type": "finish", "time": 123.45, "total": 9999 }
+ *    e o servidor responde "player_finished" {id, time, place}.
+ * Também aceita os nomes antigos: join, leave, state{x,y,z}, finish{timeMs}.
  */
 
 const http = require('node:http');
@@ -22,7 +27,7 @@ const PORT = Number(process.env.PORT) || 10000;
 const HOST = '0.0.0.0';
 
 const MIN_PLAYERS = 2;
-const MAX_PLAYERS = 6;
+const MAX_PLAYERS = 8;
 const COUNTDOWN_MS = 5000;
 const MAX_PAYLOAD_BYTES = 16 * 1024;
 const MAX_MESSAGES_PER_SECOND = 60;
@@ -53,7 +58,9 @@ function publicPlayer(player) {
     id: player.id,
     name: player.name,
     carId: player.carId,
+    carIdx: player.carIdx,
     carName: player.carName,
+    topKmh: player.topKmh,
     color: player.color,
   };
 }
@@ -75,7 +82,9 @@ function roomPlayers(room) {
 
 function sendQueueStatus() {
   const message = {
-    type: 'queue',
+    type: 'queue_update',
+    count: queue.length,
+    needed: MAX_PLAYERS,
     playersWaiting: queue.length,
     minPlayers: MIN_PLAYERS,
     maxPlayers: MAX_PLAYERS,
@@ -89,12 +98,13 @@ function removeFromQueue(player) {
   if (index !== -1) queue.splice(index, 1);
 }
 
-function createRoom() {
+function createRoom(laps = 2) {
   const room = {
     id: `corrida-${nextRoomNumber++}`,
     players: new Map(),
     state: 'waiting', // waiting | countdown | racing | finished
-    trackId: 1 + Math.floor(Math.random() * 30),
+    trackIdx: Math.floor(Math.random() * 30),
+    laps: Math.min(5, Math.max(1, Math.floor(cleanNumber(laps, 2)) || 2)),
     seed: Math.floor(Math.random() * 2147483647),
     countdownTimer: null,
     startsAt: null,
@@ -115,22 +125,31 @@ function destroyRoom(room) {
   room.players.clear();
 }
 
+function broadcastMatchFound(room, startInMs) {
+  for (const player of room.players.values()) {
+    send(player, {
+      type: 'match_found',
+      roomId: room.id,
+      youId: player.id,
+      trackIdx: room.trackIdx,
+      trackId: room.trackIdx + 1,
+      laps: room.laps,
+      seed: room.seed,
+      startInMs: Math.max(0, Math.floor(startInMs)),
+      startsAt: room.startsAt,
+      players: roomPlayers(room),
+      serverTime: now(),
+    });
+  }
+}
+
 function maybeStartCountdown(room) {
   if (room.state !== 'waiting' || room.players.size < MIN_PLAYERS) return;
 
   room.state = 'countdown';
   room.startsAt = now() + COUNTDOWN_MS;
 
-  broadcast(room, {
-    type: 'countdown',
-    roomId: room.id,
-    trackId: room.trackId,
-    seed: room.seed,
-    startsAt: room.startsAt,
-    countdownMs: COUNTDOWN_MS,
-    players: roomPlayers(room),
-    serverTime: now(),
-  });
+  broadcastMatchFound(room, COUNTDOWN_MS);
 
   room.countdownTimer = setTimeout(() => startRace(room), COUNTDOWN_MS);
 }
@@ -138,17 +157,10 @@ function maybeStartCountdown(room) {
 function startRace(room) {
   room.countdownTimer = null;
 
-  // Se alguém saiu durante a contagem e sobrou só um jogador, volta a esperar.
-  if (room.players.size < MIN_PLAYERS) {
-    room.state = 'waiting';
-    room.startsAt = null;
-    broadcast(room, {
-      type: 'countdown_cancelled',
-      roomId: room.id,
-      players: roomPlayers(room),
-      serverTime: now(),
-    });
-    fillRoomFromQueue(room);
+  // Se alguém saiu durante a contagem, quem ficou já está no lobby com o
+  // cronômetro de largada rodando no cliente: a corrida larga mesmo assim.
+  if (room.players.size === 0) {
+    destroyRoom(room);
     return;
   }
 
@@ -156,7 +168,9 @@ function startRace(room) {
   broadcast(room, {
     type: 'race_start',
     roomId: room.id,
-    trackId: room.trackId,
+    trackId: room.trackIdx + 1,
+    trackIdx: room.trackIdx,
+    laps: room.laps,
     seed: room.seed,
     startsAt: room.startsAt,
     players: roomPlayers(room),
@@ -182,7 +196,9 @@ function addPlayerToRoom(player, room, announce = true) {
     type: 'joined_room',
     playerId: player.id,
     roomId: room.id,
-    trackId: room.trackId,
+    trackId: room.trackIdx + 1,
+    trackIdx: room.trackIdx,
+    laps: room.laps,
     seed: room.seed,
     players: roomPlayers(room),
     serverTime: now(),
@@ -198,31 +214,38 @@ function addPlayerToRoom(player, room, announce = true) {
     }, player.id);
   }
 
-  // Quem entra durante a contagem recebe o horário da largada também.
+  // Quem entra durante a contagem entra na grade: reenvia o match_found
+  // para todos com a lista atualizada e o tempo restante (sem esticar).
   if (room.state === 'countdown') {
-    send(player, {
-      type: 'countdown',
-      roomId: room.id,
-      trackId: room.trackId,
-      seed: room.seed,
-      startsAt: room.startsAt,
-      countdownMs: Math.max(0, room.startsAt - now()),
-      players: roomPlayers(room),
-      serverTime: now(),
-    });
+    broadcastMatchFound(room, Math.max(0, room.startsAt - now()));
   }
 }
 
+function applyPlayerInfo(player, message) {
+  player.name = cleanText(message.name, player.name || 'Jogador', 24);
+  player.carId = cleanText(message.carId, player.carId || '', 64);
+  player.carIdx = Math.min(500, Math.max(0, Math.floor(cleanNumber(message.carIdx, player.carIdx || 0))));
+  player.carName = cleanText(message.carName, player.carName || '', 64);
+  player.topKmh = Math.min(600, Math.max(0, cleanNumber(message.topKmh, player.topKmh || 0)));
+  player.color = cleanText(message.color, player.color || '', 32);
+}
+
 function joinQuickRace(player, message) {
-  if (player.roomId || queue.includes(player)) {
-    send(player, { type: 'error', code: 'already_joined', message: 'Você já está na corrida rápida.' });
+  applyPlayerInfo(player, message);
+  const laps = Math.min(5, Math.max(1, Math.floor(cleanNumber(message.laps, 2)) || 2));
+
+  // queue_join repetido não é erro: só ressincroniza o cliente.
+  if (queue.includes(player)) {
+    sendQueueStatus();
     return;
   }
-
-  player.name = cleanText(message.name, 'Jogador', 24);
-  player.carId = cleanText(message.carId, '', 64);
-  player.carName = cleanText(message.carName, '', 64);
-  player.color = cleanText(message.color, '', 32);
+  if (player.roomId) {
+    const room = rooms.get(player.roomId);
+    if (room && room.state === 'countdown') {
+      broadcastMatchFound(room, Math.max(0, room.startsAt - now()));
+    }
+    return;
+  }
 
   // Primeiro tenta completar uma sala esperando ou em contagem.
   let room = [...rooms.values()].find(
@@ -231,7 +254,7 @@ function joinQuickRace(player, message) {
   );
 
   if (!room && queue.length > 0) {
-    room = createRoom();
+    room = createRoom(laps);
     fillRoomFromQueue(room);
   }
 
@@ -243,19 +266,11 @@ function joinQuickRace(player, message) {
   }
 
   queue.push(player);
-  send(player, {
-    type: 'queued',
-    playerId: player.id,
-    playersWaiting: queue.length,
-    minPlayers: MIN_PLAYERS,
-    maxPlayers: MAX_PLAYERS,
-    serverTime: now(),
-  });
   sendQueueStatus();
 
   // Com dois ou mais na fila, cria a sala imediatamente.
   if (queue.length >= MIN_PLAYERS) {
-    room = createRoom();
+    room = createRoom(laps);
     fillRoomFromQueue(room);
   }
 }
@@ -273,6 +288,7 @@ function leaveCurrentRoom(player, reason = 'left') {
   broadcast(room, {
     type: 'player_left',
     roomId: room.id,
+    id: player.id,
     playerId: player.id,
     reason,
     players: roomPlayers(room),
@@ -313,19 +329,23 @@ function maybeFinishRace(room) {
 function relayState(player, message) {
   if (!player.roomId) return;
   const room = rooms.get(player.roomId);
-  if (!room || room.state !== 'racing') return;
+  if (!room || (room.state !== 'racing' && room.state !== 'countdown')) return;
 
   // Repassa somente campos numéricos conhecidos. Isso evita que um cliente
   // envie objetos enormes ou dados inesperados para os outros jogadores.
   const state = {
     type: 'player_state',
     roomId: room.id,
+    id: player.id,
     playerId: player.id,
+    total: cleanNumber(message.total),
+    offset: Math.min(0.9, Math.max(-0.9, cleanNumber(message.offset))),
+    speed: cleanNumber(message.speed),
+    time: cleanNumber(message.time),
     x: cleanNumber(message.x),
     y: cleanNumber(message.y),
     z: cleanNumber(message.z),
     heading: cleanNumber(message.heading),
-    speed: cleanNumber(message.speed),
     progress: cleanNumber(message.progress),
     lap: Math.max(1, Math.floor(cleanNumber(message.lap, 1))),
     position: Math.max(0, Math.floor(cleanNumber(message.position))),
@@ -342,12 +362,21 @@ function finishRace(player, message) {
   if (!room || room.state !== 'racing' || room.finishedIds.has(player.id)) return;
 
   room.finishedIds.add(player.id);
+  // Cliente atual manda time em segundos; cliente antigo mandava timeMs.
+  const timeSeconds = message.time != null
+    ? Math.max(0, cleanNumber(message.time))
+    : Math.max(0, cleanNumber(message.timeMs)) / 1000;
   const result = {
+    place: room.results.length + 1,
     position: room.results.length + 1,
+    id: player.id,
     playerId: player.id,
     name: player.name,
     carId: player.carId,
-    timeMs: Math.max(0, Math.floor(cleanNumber(message.timeMs))),
+    carIdx: player.carIdx,
+    time: timeSeconds,
+    timeMs: Math.round(timeSeconds * 1000),
+    total: cleanNumber(message.total),
     finishedAt: now(),
   };
   room.results.push(result);
@@ -355,6 +384,10 @@ function finishRace(player, message) {
   broadcast(room, {
     type: 'player_finished',
     roomId: room.id,
+    id: player.id,
+    playerId: player.id,
+    time: result.time,
+    place: result.place,
     result,
     results: room.results,
     serverTime: now(),
@@ -386,6 +419,18 @@ function handleMessage(player, raw) {
   }
 
   switch (message.type) {
+    case 'hello':
+      applyPlayerInfo(player, message);
+      send(player, {
+        type: 'welcome',
+        id: player.id,
+        playerId: player.id,
+        minPlayers: MIN_PLAYERS,
+        maxPlayers: MAX_PLAYERS,
+        serverTime: now(),
+      });
+      break;
+    case 'queue_join':
     case 'join':
       joinQuickRace(player, message);
       break;
@@ -395,12 +440,19 @@ function handleMessage(player, raw) {
     case 'finish':
       finishRace(player, message);
       break;
+    case 'queue_leave':
+    case 'leave_race':
     case 'leave':
       leaveCurrentRoom(player);
       send(player, { type: 'left', serverTime: now() });
       break;
     case 'ping':
-      send(player, { type: 'pong', clientTime: cleanNumber(message.clientTime), serverTime: now() });
+      send(player, {
+        type: 'pong',
+        t: cleanNumber(message.t, cleanNumber(message.clientTime)),
+        clientTime: cleanNumber(message.clientTime, cleanNumber(message.t)),
+        serverTime: now(),
+      });
       break;
     default:
       send(player, { type: 'error', code: 'unknown_type', message: `Tipo desconhecido: ${message.type}` });
@@ -440,7 +492,9 @@ wss.on('connection', (ws) => {
     ws,
     name: 'Jogador',
     carId: '',
+    carIdx: 0,
     carName: '',
+    topKmh: 0,
     color: '',
     roomId: null,
     isAlive: true,
@@ -453,6 +507,7 @@ wss.on('connection', (ws) => {
 
   send(player, {
     type: 'welcome',
+    id: player.id,
     playerId: player.id,
     minPlayers: MIN_PLAYERS,
     maxPlayers: MAX_PLAYERS,
